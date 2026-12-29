@@ -2,10 +2,6 @@
 
 import { useEffect, useState } from 'react';
 import { Download, AlertTriangle, CheckCircle2 } from 'lucide-react';
-import {
-  buildWizardLocalDraftKey,
-  safeRemoveWizardLocalDraft,
-} from '@/domain/ganancias/presentation/wizardDraftRecovery';
 
 type ImportSummary = {
   summary: { salesCount: number; purchasesCount: number; fixedAssetCount: number; pendingReview: number };
@@ -32,7 +28,9 @@ type FixedAssetCandidate = {
  * cotejado/CLOSED). Tras importar recarga la página para que el wizard repueble ventas/compras desde
  * la base: así no hay riesgo de que el autosave del wizard pise los registros recién importados.
  */
-export default function MonthlyImportButton({ taxReturnId }: { taxReturnId: string | null | undefined }) {
+export default function MonthlyImportButton({ taxReturnId, updatedAt, onBusy }: {
+  taxReturnId: string; updatedAt?: string; onBusy: (busy: boolean) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ImportSummary | null>(null);
@@ -62,10 +60,13 @@ export default function MonthlyImportButton({ taxReturnId }: { taxReturnId: stri
   }
 
   const runImport = async () => {
+    onBusy(true);
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/declaraciones/${taxReturnId}/importar-mensual`, { method: 'POST' });
+      const res = await fetch(`/api/declaraciones/${taxReturnId}/importar-mensual`, {
+        method: 'POST', headers: { 'if-unmodified-since-version': updatedAt || '' },
+      });
       const payload = await res.json();
       if (!res.ok || !payload.success) {
         throw new Error(payload.error || 'No se pudo importar el libro mensual.');
@@ -73,17 +74,9 @@ export default function MonthlyImportButton({ taxReturnId }: { taxReturnId: stri
       setResult(payload.data);
       setPendingAssets(payload.data.fixedAssetCandidates || []);
       setConfirming(false);
-      // Limpia el snapshot local del wizard para que al recargar lea los registros frescos de la base
-      // (evita que un estado viejo en localStorage tape lo recién importado). Clave usada por el wizard:
-      // `jaba_wizard_state_<id>`.
-      try {
-        safeRemoveWizardLocalDraft(localStorage, buildWizardLocalDraftKey(taxReturnId));
-      } catch {
-        // si localStorage no está disponible, la recarga igual trae los datos del servidor
-      }
-      // Recarga para repoblar el wizard desde la base con los registros importados.
-      setTimeout(() => window.location.reload(), 1800);
+      window.location.reload();
     } catch (e) {
+      onBusy(false);
       setError(e instanceof Error ? e.message : 'No se pudo importar el libro mensual.');
     } finally {
       setBusy(false);

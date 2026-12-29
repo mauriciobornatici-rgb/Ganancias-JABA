@@ -21,16 +21,10 @@ import {
 } from '@/domain/ganancias/workflow/taxReturnWorkflow';
 import { MAX_DECLARATION_PAYLOAD_BYTES, exceedsContentLength } from '@/domain/ganancias/presentation/apiValidation';
 import { DEFAULT_PURCHASE_EXPENSE_TYPE } from '@/domain/ganancias/purchaseExpenseType';
+import { invoices, reductions, serverSchema, wizardSchema } from '@/domain/ganancias/persistence/wizardIntegrity';
 
-export async function GET(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const { id } = await params;
-
-    // Buscar la declaracion en la base de datos junto con todas sus tablas hijas.
-    const taxReturn = await prisma.taxReturn.findUnique({
+async function readWizard(id: string) {
+    const taxReturn = await prisma.$transaction(tx => tx.taxReturn.findUnique({
       where: { id },
       include: {
         client: true,
@@ -58,24 +52,17 @@ export async function GET(
           take: 1,
         },
       },
-    });
+    }), { isolationLevel: 'RepeatableRead', timeout: 30000 });
 
-    if (!taxReturn) {
-      return NextResponse.json(
-        { success: false, error: 'Declaracion jurada no encontrada.' },
-        { status: 404 }
-      );
-    }
+    if (!taxReturn) return null;
 
     const latestCalc = taxReturn.calculations[0] || null;
     let extraState: Record<string, unknown> = {};
 
     if (latestCalc && latestCalc.variablesSnapshot) {
-      try {
-        extraState = JSON.parse(latestCalc.variablesSnapshot);
-      } catch (e) {
-        console.error('Error parsing variablesSnapshot', e);
-      }
+      const parsed = JSON.parse(latestCalc.variablesSnapshot);
+      if (!isRecord(parsed)) throw new Error('Historial de la DDJJ incompleto.');
+      extraState = parsed;
     }
 
     const dbGeneralDeductions = taxReturn.generalDeduction
@@ -261,6 +248,7 @@ export async function GET(
         cantidadHijos: 0,
         cantidadHijosIncapacitados: 0,
         tipoDeduccionEspecial: 'Ninguna',
+        esJubiladoOchoHaberes: false,
       },
       activoTotalInicio: extraState.activoTotalInicio || '0',
       pasivoTotalInicio: extraState.pasivoTotalInicio || '0',
@@ -280,7 +268,50 @@ export async function GET(
       axiStaticBreakdown: dbAxiStaticBreakdown || extraState.axiStaticBreakdown || null,
     };
 
-    return NextResponse.json({ success: true, data: payload });
+    return payload;
+}
+
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const authError = await requireRouteAuth(req);
+  if (authError) return authError;
+  try {
+    const { id } = await params;
+    const payload = await readWizard(id);
+    if (!payload) return NextResponse.json({ success: false, error: 'DDJJ no encontrada.' }, { status: 404 });
+    const headers = { 'Cache-Control': 'private, no-store' };
+    if (req.nextUrl.searchParams.get('historial') === 'comprobantes') {
+      if (payload.status !== 'Borrador' || payload.sales.length || payload.purchases.length ||
+          payload.updatedAt !== req.headers.get('if-unmodified-since-version')) {
+        return NextResponse.json({ success: false, error: 'El borrador cambió o ya tiene comprobantes.' }, { status: 409 });
+      }
+      // Leer un cálculo por vez: cada versión puede ocupar varios MB.
+      const runs = await prisma.calculationRun.findMany({
+        where: { taxReturnId: id }, orderBy: { runDate: 'desc' }, take: 30,
+        select: { id: true, runDate: true },
+      });
+      for (const run of runs) {
+        const row = await prisma.calculationRun.findUnique({
+          where: { id: run.id }, select: { variablesSnapshot: true },
+        });
+        if (!row?.variablesSnapshot) continue;
+        let snapshot: unknown;
+        try {
+          snapshot = JSON.parse(row.variablesSnapshot);
+        } catch {
+          continue;
+        }
+        const result = invoices.safeParse(snapshot);
+        if (result.success && result.data.sales.length && result.data.purchases.length &&
+            [...result.data.sales, ...result.data.purchases].every(row => row.date.startsWith(payload.fiscalYear + '-'))) {
+          return NextResponse.json({ success: true, data: { ...result.data, runDate: run.runDate, id } }, { headers });
+        }
+      }
+      return NextResponse.json({ success: false, error: 'No hay un par completo en las últimas 30 versiones.' }, { status: 404 });
+    }
+    return NextResponse.json({ success: true, data: payload }, { headers });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: `Error al obtener declaracion: ${errorMessage(err)}` },
@@ -393,6 +424,18 @@ export async function PUT(
           updatedAt: staleDecision.currentUpdatedAt,
         },
       }, { status: staleDecision.httpStatus });
+    }
+
+    const next = wizardSchema.safeParse(body);
+    if (!next.success || body.id !== id || body.cuit !== existingReturn.client.cuit ||
+        body.fiscalYear !== existingReturn.fiscalYear.year) {
+      return NextResponse.json({ success: false, error: 'DDJJ incompleta o identidad incorrecta. No se guardó.' }, { status: 422 });
+    }
+    const previous = serverSchema.parse(await readWizard(id));
+    if (previous.updatedAt !== lastKnownUpdatedAt) throw new StaleTaxReturnWriteError();
+    const changes = reductions(previous, next.data);
+    if (changes.length && JSON.stringify(body.confirmedRemovals) !== JSON.stringify(changes)) {
+      return NextResponse.json({ success: false, error: 'Confirme las bajas antes de guardar.', changes }, { status: 422 });
     }
 
     const savedReturn = await prisma.$transaction(async tx => {

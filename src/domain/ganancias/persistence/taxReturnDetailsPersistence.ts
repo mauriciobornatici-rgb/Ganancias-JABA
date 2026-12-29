@@ -111,6 +111,7 @@ type FixedAssetPayload = {
 };
 
 type BankAccountPayload = {
+  currency?: string;
   name?: string;
   cuitBank?: string;
   accountNumber?: string;
@@ -627,6 +628,9 @@ export async function persistTaxReturnDetails({
     }) as DbParameterSet | null;
   }
 
+  if (dbParamSet && dbParamSet.fiscalYearId && dbParamSet.fiscalYearId !== existingReturn.fiscalYearId) {
+    throw new TaxReturnInvalidPayloadError('taxParameterSetId', 'La resolución no corresponde al período de la DDJJ.');
+  }
   if (!dbParamSet) {
     dbParamSet = await db.taxParameterSet.findFirst({
       where: { fiscalYear: { year: fiscalYearNumber }, status: 'validado' },
@@ -845,6 +849,7 @@ export async function persistTaxReturnDetails({
         return {
           taxReturnId,
           bankName: stringInput(bank.name),
+          currency: stringInput(bank.currency, 'ARS'),
           cuitBank: stringInput(bank.cuitBank),
           accountNumber: stringInput(bank.accountNumber),
           accountType: stringInput(bank.accountType, 'Cuenta Corriente'),
@@ -1030,6 +1035,10 @@ export async function persistTaxReturnDetails({
   const extraStateData = {
     currentStep: currentStep || 1,
     taxParameterSetId: dbParamSet.id,
+    initialStock,
+    finalStock,
+    bankAccounts,
+    personalLiabilities,
     generalDeductions,
     personalDeductions,
     activoTotalInicio,

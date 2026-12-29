@@ -52,6 +52,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
       where: { id: taxReturnId },
       select: {
         id: true,
+        updatedAt: true,
         status: true,
         clientId: true,
         client: { select: { cuit: true, name: true } },
@@ -69,6 +70,8 @@ export async function POST(request: NextRequest, context: RouteContext) {
       );
     }
 
+    const stale = () => NextResponse.json({ success: false, error: 'La DDJJ cambió. Recargue antes de importar.' }, { status: 409 });
+    if (request.headers.get('if-unmodified-since-version') !== taxReturn.updatedAt.toISOString()) return stale();
     const year = taxReturn.fiscalYear.year;
     const clientId = taxReturn.clientId;
 
@@ -159,56 +162,65 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const idcb = buildIdcbWithholdingDrafts(idcbEntries);
 
     // Reemplazo idempotente: borra lo importado antes (no las cargas manuales) y recrea.
-    await prisma.$transaction([
-      prisma.salesInvoice.deleteMany({ where: { taxReturnId, importSource: MONTHLY_IMPORT_SOURCE } }),
-      prisma.purchaseInvoice.deleteMany({ where: { taxReturnId, importSource: MONTHLY_IMPORT_SOURCE } }),
-      prisma.fixedAssetImportCandidate.deleteMany({ where: { taxReturnId, status: 'PENDING' } }),
-      // Pagos a cuenta de impuesto al cheque creados por esta importación (certificado IDCB-AAAA-MM).
-      // Las retenciones cargadas a mano no llevan ese certificado y no se tocan.
-      prisma.taxWithholding.deleteMany({
-        where: { taxReturnId, taxCode: IDCB_TAX_CODE, certificateNumber: { startsWith: IDCB_CERTIFICATE_PREFIX } },
-      }),
-      prisma.taxWithholding.createMany({ data: idcb.drafts.map(draft => ({
-        taxReturnId,
-        agentName: draft.agentName,
-        taxCode: draft.taxCode,
-        taxDescription: draft.taxDescription,
-        date: draft.date,
-        certificateNumber: draft.certificateNumber,
-        operationDescription: draft.operationDescription,
-        amount: draft.amount,
-      })) }),
-      prisma.salesInvoice.createMany({ data: mapped.sales.map(s => ({ ...s, taxReturnId })) }),
-      prisma.purchaseInvoice.createMany({ data: [...mapped.purchases, ...iibbExpenseDrafts].map(p => ({ ...p, taxReturnId })) }),
-      // skipDuplicates: un candidato ya procesado (status != PENDING) no se borra arriba; sin esto,
-      // recrearlo violaría @@unique(taxReturnId, sourceFiscalDocumentId) y abortaría toda la importación.
-      prisma.fixedAssetImportCandidate.createMany({ skipDuplicates: true, data: mapped.fixedAssetCandidates.map(candidate => ({
-        taxReturnId,
-        sourceFiscalDocumentId: candidate.sourceFiscalDocumentId,
-        sourceMonth: candidate.month,
-        description: candidate.description,
-        counterpartyName: candidate.counterpartyName,
-        purchaseDate: candidate.date,
-        originalCost: candidate.cost,
-      })) }),
-      prisma.auditLog.create({ data: {
-        action: 'IMPORT',
-        entityType: 'TaxReturn',
-        entityId: taxReturnId,
-        clientCuit: taxReturn.client?.cuit,
-        clientName: taxReturn.client?.name,
-        fiscalYear: year,
-        details: JSON.stringify({
-          from: 'libro fiscal mensual (IVA)',
-          monthsUsed,
-          ...mapped.summary,
-          iibbTotal: iibbTotal.toFixed(2),
-          idcbMonths: idcb.monthsUsed,
-          idcbLoaded: idcb.totalLoaded.toFixed(2),
-          idcbComputable: idcb.totalComputable.toFixed(2),
-        }),
-      } }),
-    ]);
+    const imported = await prisma.$transaction(async tx => {
+      const reserved = await tx.taxReturn.updateMany({
+        where: { id: taxReturnId, updatedAt: taxReturn.updatedAt },
+        data: { updatedAt: new Date() },
+      });
+      if (!reserved.count) return false;
+      await Promise.all([
+          tx.salesInvoice.deleteMany({ where: { taxReturnId, importSource: MONTHLY_IMPORT_SOURCE } }),
+          tx.purchaseInvoice.deleteMany({ where: { taxReturnId, importSource: MONTHLY_IMPORT_SOURCE } }),
+          tx.fixedAssetImportCandidate.deleteMany({ where: { taxReturnId, status: 'PENDING' } }),
+          // Pagos a cuenta de impuesto al cheque creados por esta importación (certificado IDCB-AAAA-MM).
+          // Las retenciones cargadas a mano no llevan ese certificado y no se tocan.
+          tx.taxWithholding.deleteMany({
+            where: { taxReturnId, taxCode: IDCB_TAX_CODE, certificateNumber: { startsWith: IDCB_CERTIFICATE_PREFIX } },
+          }),
+          tx.taxWithholding.createMany({ data: idcb.drafts.map(draft => ({
+            taxReturnId,
+            agentName: draft.agentName,
+            taxCode: draft.taxCode,
+            taxDescription: draft.taxDescription,
+            date: draft.date,
+            certificateNumber: draft.certificateNumber,
+            operationDescription: draft.operationDescription,
+            amount: draft.amount,
+          })) }),
+          tx.salesInvoice.createMany({ data: mapped.sales.map(s => ({ ...s, taxReturnId })) }),
+          tx.purchaseInvoice.createMany({ data: [...mapped.purchases, ...iibbExpenseDrafts].map(p => ({ ...p, taxReturnId })) }),
+          // skipDuplicates: un candidato ya procesado (status != PENDING) no se borra arriba; sin esto,
+          // recrearlo violaría @@unique(taxReturnId, sourceFiscalDocumentId) y abortaría toda la importación.
+          tx.fixedAssetImportCandidate.createMany({ skipDuplicates: true, data: mapped.fixedAssetCandidates.map(candidate => ({
+            taxReturnId,
+            sourceFiscalDocumentId: candidate.sourceFiscalDocumentId,
+            sourceMonth: candidate.month,
+            description: candidate.description,
+            counterpartyName: candidate.counterpartyName,
+            purchaseDate: candidate.date,
+            originalCost: candidate.cost,
+          })) }),
+          tx.auditLog.create({ data: {
+            action: 'IMPORT',
+            entityType: 'TaxReturn',
+            entityId: taxReturnId,
+            clientCuit: taxReturn.client?.cuit,
+            clientName: taxReturn.client?.name,
+            fiscalYear: year,
+            details: JSON.stringify({
+              from: 'libro fiscal mensual (IVA)',
+              monthsUsed,
+              ...mapped.summary,
+              iibbTotal: iibbTotal.toFixed(2),
+              idcbMonths: idcb.monthsUsed,
+              idcbLoaded: idcb.totalLoaded.toFixed(2),
+              idcbComputable: idcb.totalComputable.toFixed(2),
+            }),
+          } }),
+      ]);
+      return true;
+    }, { timeout: 30000 });
+    if (!imported) return stale();
 
     // Snapshot durable (sourceHash) para detectar si la base mensual cambió luego.
     let snapshot: { id: string; confirmed: boolean } | null = null;

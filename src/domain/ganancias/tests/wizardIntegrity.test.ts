@@ -45,6 +45,16 @@ describe('Integridad de la DDJJ', () => {
     expect(recoveryCandidate('{', server)).toBeNull();
   });
 
+  it('no guarda ni recupera retenciones sin una fecha real', () => {
+    const item = { taxCode: 'Ganancias', amount: '100' };
+    for (const date of [undefined, '', '2026-02-30']) {
+      const incomplete = { ...local, withholdings: [{ ...item, date }] };
+      expect(wizardSchema.safeParse(incomplete).success).toBe(false);
+      expect(recoveryCandidate(JSON.stringify(incomplete), server)).toBeNull();
+    }
+    expect(wizardSchema.safeParse({ ...local, withholdings: [{ ...item, date: '2026-02-28' }] }).success).toBe(true);
+  });
+
   it('mantiene cantidades, importes y clasificaciones', () => {
     const restored = recoveryCandidate(JSON.stringify(local), server)!;
     expect(restored.sales).toHaveLength(2706);

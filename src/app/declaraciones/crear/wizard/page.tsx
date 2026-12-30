@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
+import { PaperInvoices, useWizardPrint } from './WizardPrint';
 import MonthlyImportButton from './MonthlyImportButton';
 import { PurchaseMonthlySummaryPanel } from './PurchaseMonthlySummaryPanel';
 import {
@@ -567,8 +568,12 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
     created: setPersistedReturnId, setStatus: setLoadedReturnStatus,
   });
   const localDraftWarning = persist.localError;
-  const serverDraftWarning = persist.error || (persist.invalid ? 'Revise el campo ' + persist.invalid : '');
-  const blockSave = isLoadedReturnImmutable || persist.busy || persist.conflict || isUploading || isLoadingData;
+  const paper = useWizardPrint(currentStep);
+  const missingDate = withholdings.findIndex(row => !row.date || !Number.isFinite(Date.parse(row.date)));
+  const serverDraftWarning = persist.error || (missingDate >= 0
+    ? 'Falta la fecha de la retención o pago n.º ' + (missingDate + 1) + '. Ingrese la fecha del comprobante en el paso 5 antes de guardar.'
+    : persist.invalid ? 'Revise el campo ' + persist.invalid : '');
+  const blockSave = isLoadedReturnImmutable || missingDate >= 0 || persist.busy || persist.conflict || isUploading || isLoadingData;
   const identityLocked = Boolean(activeReturnId) || persist.busy || maxVisitedStep > 1 || persist.needsReview;
 
   useEffect(() => {
@@ -1410,7 +1415,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
     clientName,
     cuit,
     fiscalYear,
-    status: activeReturnId ? 'Borrador / En edicion' : 'Nueva DDJJ sin guardar',
+    status: activeReturnId ? loadedReturnStatus + (persist.dirty ? ' · Cambios pendientes' : '') : 'Nueva DDJJ sin guardar',
     currentStep,
     sales,
     purchases,
@@ -1685,14 +1690,22 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
               Volver al Dashboard
             </Link>
             <span className="text-zinc-800">|</span>
-            <button
-              type="button"
-              onClick={() => typeof window !== 'undefined' && window.print()}
-              className="hover:text-teal-400 transition-colors flex items-center gap-1.5 text-xs text-zinc-400 font-bold uppercase tracking-wider cursor-pointer bg-transparent border-0"
-            >
-              <Printer className="h-4 w-4 text-teal-455" />
-              Generar Legajo de Carga (PDF)
-            </button>
+            <details className="relative">
+              <summary className="flex items-center gap-2 text-xs font-bold text-teal-300 cursor-pointer">
+                <Printer className="h-4 w-4" /> Imprimir / PDF ▾
+              </summary>
+              <div className="absolute top-7 left-0 z-50 w-64 rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-xs shadow-xl">
+                {([['step', 'Imprimir paso ' + currentStep + ' completo'], ['all', 'Imprimir los 6 pasos con detalle'],
+                  ['summary', 'Legajo resumido']] as const).map(([mode, label]) => (
+                  <button key={mode} type="button" className="block w-full p-3 text-left hover:bg-zinc-800"
+                    onClick={event => {
+                      event.currentTarget.closest('details')?.removeAttribute('open');
+                      paper.print(mode);
+                    }}>{label}</button>
+                ))}
+                <p className="p-3 text-zinc-400">El detalle incluye todas las filas, sin filtros. Para crear un PDF, elija «Guardar como PDF» al imprimir.</p>
+              </div>
+            </details>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1783,7 +1796,17 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
         </div>
       </div>
 
-      <WizardLoadReportPrint report={loadReport} />
+      <div id="wizard-summary" data-selected={paper.summary} className={paper.summary ? '' : 'hidden'}>
+        <WizardLoadReportPrint report={loadReport} />
+      </div>
+      <article className={paper.summary ? 'hidden' : 'wizard-document hidden print:block'}>
+        <header>
+          <strong>JABA · Ganancias {fiscalYear} · {clientName} · {cuit}</strong>
+          <p>{loadedReturnStatus} · {serverDraftWarning || (persist.dirty || persist.busy || !persist.updatedAt
+            ? 'Cambios pendientes de guardado' : 'Guardado en la base')}</p>
+        </header>
+        <div id="wizard-paper" />
+      </article>
 
       {/* CONTENIDO DEL WIZARD: mismo ancho que el header y la barra de progreso (max-w-7xl).
           Con max-w-5xl las tablas de comprobantes scrolleaban horizontalmente aun con
@@ -1829,7 +1852,17 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                   <p className="mt-1 text-xs leading-normal text-zinc-300">{serverDraftWarning}</p>
                 </div>
               </div>
-              {!blockSave && (
+              {missingDate >= 0 && !isLoadedReturnImmutable ? (
+                <button type="button" className="text-amber-200 underline" onClick={() => {
+                  setActiveSubTab('deducciones');
+                  updateCurrentStep(5);
+                  requestAnimationFrame(() => {
+                    const field = document.getElementById('retention-date-' + missingDate);
+                    field?.focus();
+                    field?.scrollIntoView({ block: 'center' });
+                  });
+                }}>Completar fecha</button>
+              ) : !blockSave && (
                 <button
                   type="button"
                   onClick={() => handleSaveAction('borrador')}
@@ -1857,10 +1890,10 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
         )}
 
         {/* ENVASE DE CONTENIDO (GLASSMORPHISM PANEL) */}
-        <div className="bg-[#121216] border border-zinc-800 rounded-xl p-8 shadow-2xl">
+        <div data-wizard-panel="" className="bg-[#121216] border border-zinc-800 rounded-xl p-8 shadow-2xl">
 
           {/* PASO 1: IDENTIFICACIÓN DEL CLIENTE Y PERÍODO */}
-          {currentStep === 1 && (
+          {paper.showStep(1) && (
             <div className="space-y-6">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 1: Identificación del Contribuyente</h2>
@@ -1911,7 +1944,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                   </div>
 
                   {/* Dropdown Options List */}
-                  {!identityLocked && isDropdownOpen && dbClients.length > 0 && (
+                  {!paper.detailed && !identityLocked && isDropdownOpen && dbClients.length > 0 && (
                     <div className="absolute left-0 right-0 mt-1 max-h-60 overflow-y-auto bg-[#121216]/95 backdrop-blur-md border border-zinc-800 rounded-lg shadow-2xl z-50 divide-y divide-zinc-850">
                       {dbClients
                         .filter(c => {
@@ -2221,9 +2254,9 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
           )}
 
           {/* PASO 2: INGRESOS Y VENTAS */}
-          {currentStep === 2 && (
+          {paper.showStep(2) && (
             <div className="space-y-6">
-              {!blockSave && !persist.dirty && <MonthlyImportButton taxReturnId={activeReturnId} updatedAt={persist.updatedAt} onBusy={setMonthlyBusy} />}
+              {!paper.detailed && !blockSave && !persist.dirty && <MonthlyImportButton taxReturnId={activeReturnId} updatedAt={persist.updatedAt} onBusy={setMonthlyBusy} />}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-white tracking-tight">Paso 2: Ventas e Ingresos Comerciales</h2>
@@ -2282,6 +2315,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                 />
               )}
 
+              {paper.detailed ? <PaperInvoices rows={sales} sales /> : <>
               {/* ACCIONES MASIVAS - BULK ACTIONS PANEL */}
               {selectedSales.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg bg-teal-500/10 border border-teal-500/25 mb-4 animate-fadeIn">
@@ -2465,6 +2499,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                 <Plus className="h-4 w-4 stroke-[3.5]" />
                 Añadir Fila Manual
               </button>
+              </>}
 
               {/* PARTICIPACION EN SOCIEDADES (punto 3 del PDF, criterio 2026-07-24):
                   se cargan % y resultado total; la app calcula el atribuido y queda editable. */}
@@ -2614,7 +2649,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
           )}
 
           {/* PASO 3: CARGA DE COMPRAS Y GASTOS CON CMV */}
-          {currentStep === 3 && (
+          {paper.showStep(3) && (
             <div className="space-y-6">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
@@ -2685,6 +2720,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                 />
               )}
 
+              {paper.detailed ? <PaperInvoices rows={purchases} sales={false} /> : <>
               {/* ACCIONES MASIVAS - BULK ACTIONS PANEL */}
               {selectedPurchases.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg bg-teal-500/10 border border-teal-500/25 mb-4 animate-fadeIn">
@@ -2884,6 +2920,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                 <Plus className="h-4 w-4 stroke-[3.5]" />
                 Añadir Fila Manual
               </button>
+              </>}
 
               {/* SECCIÓN: EXISTENCIAS Y CÁLCULO DE COSTO DE VENTAS (CMV) */}
               <div className="border-t border-zinc-800 pt-6 mt-6 space-y-4">
@@ -2940,7 +2977,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
           )}
 
           {/* PASO 4: PATRIMONIO Y ACTIVOS FIJOS */}
-          {currentStep === 4 && (
+          {paper.showStep(4) && (
             <div className="space-y-8 animate-fadeIn">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 4: Patrimonio y Activos Fijos</h2>
@@ -3799,7 +3836,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
           )}
 
           {/* PASO 5: DEDUCCIONES Y AJUSTES */}
-          {currentStep === 5 && (
+          {paper.showStep(5) && (
             <div className="space-y-8 animate-fadeIn">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 5: Deducciones Generales, Retenciones y Ajustes</h2>
@@ -3832,7 +3869,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                 </button>
               </div>
 
-              {activeSubTab === 'deducciones' ? (
+              {(paper.detailed || activeSubTab === 'deducciones') && (
                 <div className="space-y-8 animate-fadeIn">
               {/* SECCIÓN 1: DEDUCCIONES GENERALES */}
               {(() => {
@@ -3854,7 +3891,7 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                   (generalDeductions.donaciones && generalDeductions.donaciones !== '0') ||
                   (generalDeductions.honorariosMedicos && generalDeductions.honorariosMedicos !== '0');
 
-                const showSecondary = showAllDeductions || hasSecondaryDeductionsValue;
+                const showSecondary = paper.detailed || showAllDeductions || hasSecondaryDeductionsValue;
                 const documentationNotice = getGeneralDeductionsDocumentationNotice();
 
                 return (
@@ -4142,6 +4179,10 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
                           <td className="px-4 py-2">
                             <input
                               type="date"
+                              id={'retention-date-' + index}
+                              aria-label={'Fecha de retención o pago ' + (index + 1)}
+                              aria-invalid={missingDate === index}
+                              required
                               value={withholding.date || ''}
                               onChange={(e) => handleCellChange(index, 'date', e.target.value, 'withholdings')}
                               className="bg-transparent border-0 text-white text-xs font-mono focus:ring-0 focus:outline-none w-full"
@@ -4233,7 +4274,8 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
               </div>
 
                 </div>
-              ) : (
+              )}
+              {(paper.detailed || activeSubTab === 'axi') && (
                 <div className="space-y-8 animate-fadeIn">
                   {/* AXI DASHBOARD PANEL GRID */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -4597,7 +4639,8 @@ function Wizard({ routeReturnId }: { routeReturnId: string }) {
           )}
 
           {/* PASO 6: CIERRE Y CONSOLIDACIÓN (CALCULATION MOTOR RESULTS) */}
-          {currentStep === 6 && calculationResult && (
+          {paper.showStep(6) && !calculationResult && <h2>Paso 6: Liquidación pendiente de cálculo</h2>}
+          {paper.showStep(6) && calculationResult && (
             <div className="space-y-8">
 
               {/* CABECERA DE RESULTADOS */}

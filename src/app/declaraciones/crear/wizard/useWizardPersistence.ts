@@ -148,17 +148,19 @@ export function useWizardPersistence({ id, draft: input, immutable, paused, appl
   }), [draft, id, ack]);
 
   useEffect(() => {
-    if (!dirty || !checked?.success || needsReview || conflict || (!id && draft.currentStep === 1)) return;
+    if (!dirty || needsReview || conflict || (!id && draft.currentStep === 1)) return;
     // Una clave por instancia. No modificar las copias anteriores, ni al cancelar ni al guardar.
     try {
       session.current ||= crypto.randomUUID();
       const key = id ? buildWizardLocalDraftKey(id) : buildWizardNewLocalDraftKey(String(draft.cuit)) + ':' + draft.fiscalYear;
-      localStorage.setItem(key + ':' + session.current, copyData());
+      // Conservar la última copia recuperable mientras se completa un dato obligatorio.
+      const suffix = checked?.success ? '' : ':incompleta';
+      localStorage.setItem(key + ':' + session.current + suffix, copyData());
     } catch {
       queueMicrotask(() => setLocalError(WIZARD_LOCAL_DRAFT_STORAGE_ERROR_MESSAGE));
       return;
     }
-    if (busy || paused || error || localError) return;
+    if (!checked?.success || busy || paused || error || localError) return;
     const timer = setTimeout(() => void save('auto'), 1600);
     return () => clearTimeout(timer);
   }, [dirty, checked?.success, needsReview, id, draft, copyData, busy, paused, conflict, error, localError, save]);

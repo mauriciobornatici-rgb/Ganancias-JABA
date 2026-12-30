@@ -26,7 +26,7 @@ export const wizardSchema = invoices.extend({
     tcInitial: money, tcFinal: money, interests: money, currency: text })),
   cashHoldings: z.array(z.looseObject({ currency: text, nominalInitial: money, nominalFinal: money, tcFinal: money })),
   receivables: z.array(balances), liabilities: z.array(balances),
-  withholdings: z.array(z.looseObject({ amount: money, taxCode: text })),
+  withholdings: z.array(z.looseObject({ amount: money, taxCode: text, date: z.iso.date() })),
   societyParticipations: z.array(z.looseObject({ cuit: text, denomination: text, participationPercent: money,
     societyResult: money, attributedResultOverride: z.union([money, z.literal('')]), overrideReason: text })),
   personalAssets: z.array(z.looseObject({ ...values, type: text })),

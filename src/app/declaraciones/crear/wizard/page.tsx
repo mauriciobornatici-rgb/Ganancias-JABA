@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
+import { PaperInvoices, useWizardPrint } from './WizardPrint';
 import MonthlyImportButton from './MonthlyImportButton';
 import { PurchaseMonthlySummaryPanel } from './PurchaseMonthlySummaryPanel';
 import {
@@ -45,27 +46,9 @@ import {
   matchesPurchaseMonthFilter,
   type PurchaseMonthFilter,
 } from '@/domain/ganancias/presentation/purchaseMonthlySummary';
-import {
-  WIZARD_UNSAVED_EXIT_MESSAGE,
-  shouldWarnBeforeWizardExit,
-} from '@/domain/ganancias/presentation/wizardExitGuard';
-import {
-  WIZARD_NEW_LOCAL_DRAFT_RECOVERY_MESSAGE,
-  WIZARD_LOCAL_DRAFT_RECOVERY_MESSAGE,
-  buildWizardLocalDraftKey,
-  buildWizardNewLocalDraftKey,
-  findLatestWizardNewLocalDraft,
-  parseWizardLocalDraftContent,
-  saveWizardLocalDraft,
-  safeRemoveWizardLocalDraft,
-  shouldOfferWizardDraftRecovery,
-} from '@/domain/ganancias/presentation/wizardDraftRecovery';
-import {
-  WIZARD_SERVER_DRAFT_RETRY_LABEL,
-  WIZARD_SERVER_DRAFT_STALE_MESSAGE,
-  buildWizardServerDraftSyncErrorMessage,
-  isWizardStaleServerDraftError,
-} from '@/domain/ganancias/presentation/wizardServerSync';
+import { WIZARD_UNSAVED_EXIT_MESSAGE } from '@/domain/ganancias/presentation/wizardExitGuard';
+import { useWizardPersistence } from './useWizardPersistence';
+import { serverSchema, type Draft } from '@/domain/ganancias/persistence/wizardIntegrity';
 import {
   buildWizardAxiDynamicReconciliation,
   buildWizardEffectiveCalculationParams,
@@ -88,7 +71,6 @@ import {
   resolveWizardRouteReturnId,
   shouldApplyWizardSnapshotField,
   shouldRequestActiveTaxParameters,
-  shouldResetWizardDetailsOnIdentityChange,
   splitWizardImportDuplicates,
   WIZARD_OTHER_JUSTIFICATION_PRESETS,
   wizardMoneyToNumber,
@@ -126,13 +108,7 @@ import {
   buildTaxReturnPreviewRequest,
   hydrateTaxReturnPreviewResult,
 } from '@/domain/ganancias/presentation/taxReturnPreview';
-import {
-  buildDuplicateTaxReturnRedirectPath,
-  buildTaxReturnSaveRequest,
-  resolveTaxReturnSaveTarget,
-} from '@/domain/ganancias/presentation/taxReturnSaveFlow';
 import { isTaxReturnImmutable } from '@/domain/ganancias/workflow/taxReturnWorkflow';
-import { mockTaxReturns, mockClients } from '@/domain/ganancias/mockData';
 import { WizardLoadReportPrint } from './WizardLoadReportPrint';
 
 // Escala Art 94 Mock (2025)
@@ -250,6 +226,7 @@ function errorMessage(err: unknown): string {
 
 // Forma comun de los datos de una declaracion, tal como llegan de la base o del autoguardado local
 type WizardStateSnapshot = {
+  autoCalcInitialBalances?: boolean;
   cuit?: string;
   clientName?: string;
   status?: string;
@@ -335,23 +312,24 @@ export default function WizardPage() {
   const params = useParams();
   const id = params?.id as string;
   const routeReturnId = resolveWizardRouteReturnId(id);
+  return <Wizard key={routeReturnId} routeReturnId={routeReturnId} />;
+}
+
+function Wizard({ routeReturnId }: { routeReturnId: string }) {
   const [persistedReturnId, setPersistedReturnId] = useState('');
   const activeReturnId = persistedReturnId || routeReturnId;
   const [loadedReturnStatus, setLoadedReturnStatus] = useState('Borrador');
   const isLoadedReturnImmutable = isTaxReturnImmutable(loadedReturnStatus);
-  const initialCuitRef = React.useRef<string | null>(null);
-  const isCreatingRef = React.useRef(false);
-  // Copia local capturada antes de aplicar los datos de la base, para ofrecer recuperacion de carga no guardada
-  const pendingLocalRecoveryRef = React.useRef<{ localDraftRaw: string; serverUpdatedAt: string | null } | null>(null);
+  const [autoCalcInitialBalances, setAutoCalcInitialBalances] = useState(true);
+  const [monthlyBusy, setMonthlyBusy] = useState(false);
   const [currentStep, setCurrentStep] = useState(readInitialWizardStepFromUrl);
   const [maxVisitedStep, setMaxVisitedStep] = useState(readInitialWizardStepFromUrl);
 
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadSummary, setUploadSummary] = useState<ImportSummary | null>(null);
-  const [loadedRouteReturnId, setLoadedRouteReturnId] = useState('');
   const [isHistoryImportLoading, setIsHistoryImportLoading] = useState(false);
-  const isLoadingData = isHistoryImportLoading || (routeReturnId !== '' && loadedRouteReturnId !== routeReturnId);
+  const isLoadingData = isHistoryImportLoading || monthlyBusy;
 
   const updateCurrentStep = React.useCallback((nextStep: number) => {
     const boundedStep = Math.max(1, Math.min(6, nextStep));
@@ -395,12 +373,7 @@ export default function WizardPage() {
   // Control de Modales de Persistencia y Cierre
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [modalActionType, setModalActionType] = useState<'borrador' | 'cerrar' | null>(null);
-  const [modalLoading, setModalLoading] = useState(true);
-  const [localDraftSavedAt, setLocalDraftSavedAt] = useState<string | null>(null);
-  const [localDraftWarning, setLocalDraftWarning] = useState<string | null>(null);
-  const [loadedServerUpdatedAt, setLoadedServerUpdatedAt] = useState<string | null>(null);
-  const [serverDraftSavedAt, setServerDraftSavedAt] = useState<string | null>(null);
-  const [serverDraftWarning, setServerDraftWarning] = useState<string | null>(null);
+  const [modalLoading, setModalLoading] = useState(false);
 
   const [step1Error, setStep1Error] = useState<string | null>(null);
   const [clientRegistryLoadError, setClientRegistryLoadError] = useState<string | null>(null);
@@ -412,22 +385,6 @@ export default function WizardPage() {
 
   const [dbClients, setDbClients] = useState<WizardClient[]>([]);
   const [dbDeclaraciones, setDbDeclaraciones] = useState<WizardTaxReturnSummary[]>([]);
-  const localDraftSavedAtLabel = localDraftSavedAt
-    ? new Date(localDraftSavedAt).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })
-    : null;
-  const serverDraftSavedAtLabel = serverDraftSavedAt
-    ? new Date(serverDraftSavedAt).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })
-    : null;
-
-  const reportLocalDraftSave = React.useCallback((result: ReturnType<typeof saveWizardLocalDraft>) => {
-    if (result.ok) {
-      setLocalDraftSavedAt(result.savedAt);
-      setLocalDraftWarning(null);
-      return;
-    }
-
-    setLocalDraftWarning(result.errorMessage);
-  }, []);
 
   const checkIfStepHasData = (step: number): boolean => {
     if (step === 1) {
@@ -462,80 +419,6 @@ export default function WizardPage() {
     return false;
   };
 
-  const saveToServer = (targetStep: number) => {
-    const saveTarget = resolveTaxReturnSaveTarget({ routeId: id, persistedReturnId });
-    if (saveTarget.isCreate) return;
-    if (isLoadedReturnImmutable) return;
-
-    const payload = {
-      cuit,
-      clientName,
-      fiscalYear,
-      currentStep: targetStep,
-      taxParameterSetId,
-      sales,
-      purchases,
-      fixedAssets,
-      initialStock,
-      finalStock,
-      bankAccounts,
-      cashHoldings,
-      receivables,
-      liabilities,
-      withholdings,
-      societyParticipations,
-      generalDeductions,
-      personalDeductions,
-      personalAssets,
-      personalLiabilities,
-      otherJustifications,
-      activoTotalInicio,
-      pasivoTotalInicio,
-      bienesNoComputablesInicio,
-      saldoAFavorAnterior,
-      quebrantosAnteriores,
-      axiDynamic,
-      axiStaticBreakdown,
-      lastKnownUpdatedAt: loadedServerUpdatedAt,
-      status: 'Borrador'
-    };
-
-    fetch(saveTarget.url, {
-      method: saveTarget.method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    })
-    .then(async response => ({
-      httpStatus: response.status,
-      body: await response.json(),
-    }))
-    .then(({ httpStatus, body: res }) => {
-      if (!res.success) {
-        console.error("Error al auto-guardar DDJJ en el servidor:", res.error);
-        const isStale = isWizardStaleServerDraftError({
-          status: httpStatus,
-          code: res.code,
-          error: res.error,
-        });
-        setServerDraftWarning(isStale
-          ? WIZARD_SERVER_DRAFT_STALE_MESSAGE
-          : buildWizardServerDraftSyncErrorMessage(res.error));
-        return;
-      }
-
-      const savedAt = typeof res.data?.updatedAt === 'string'
-        ? res.data.updatedAt
-        : new Date().toISOString();
-      setLoadedServerUpdatedAt(savedAt);
-      setServerDraftSavedAt(savedAt);
-      setServerDraftWarning(null);
-    })
-    .catch(err => {
-      console.error("Error de red al auto-guardar en el servidor:", err);
-      setServerDraftWarning(buildWizardServerDraftSyncErrorMessage(errorMessage(err)));
-    });
-  };
-
   const changeStep = (newStep: number) => {
     // Si intentamos avanzar desde el paso 1 sin un cliente registrado
     if (newStep > 1) {
@@ -559,7 +442,6 @@ export default function WizardPage() {
     }
     setStep1Error(null);
     updateCurrentStep(newStep);
-    saveToServer(newStep);
   };
 
   const handleSaveAction = (type: 'borrador' | 'cerrar') => {
@@ -580,101 +462,15 @@ export default function WizardPage() {
       }
     }
 
-    setShowSaveModal(true);
-    setModalActionType(type);
-    setModalLoading(true);
-
-    const targetStatus = type === 'borrador' ? 'Borrador' : 'Cerrada';
-
-    const payload = {
-      cuit,
-      clientName,
-      fiscalYear,
-      currentStep,
-      taxParameterSetId,
-      sales,
-      purchases,
-      fixedAssets,
-      initialStock,
-      finalStock,
-      bankAccounts,
-      cashHoldings,
-      receivables,
-      liabilities,
-      withholdings,
-      societyParticipations,
-      generalDeductions,
-      personalDeductions,
-      personalAssets,
-      personalLiabilities,
-      otherJustifications,
-      activoTotalInicio,
-      pasivoTotalInicio,
-      bienesNoComputablesInicio,
-      saldoAFavorAnterior,
-      quebrantosAnteriores,
-      axiDynamic,
-      axiStaticBreakdown,
-      lastKnownUpdatedAt: loadedServerUpdatedAt,
-      status: targetStatus
-    };
-
-    const saveRequest = buildTaxReturnSaveRequest({ routeId: id, persistedReturnId, payload });
-
-    fetch(saveRequest.url, saveRequest.init)
-    .then(res => res.json())
-    .then(res => {
-      if (res.success) {
-        const serverUpdatedAt = typeof res.data?.updatedAt === 'string'
-          ? res.data.updatedAt
-          : new Date().toISOString();
-        setLoadedServerUpdatedAt(serverUpdatedAt);
-        setServerDraftSavedAt(serverUpdatedAt);
-        setServerDraftWarning(null);
-
-        if (saveRequest.target.isCreate && res.data?.id) {
-          const newId = res.data.id;
-          const newDraftKey = buildWizardNewLocalDraftKey(cuit);
-          const newestLocalDraft = parseWizardLocalDraftContent(localStorage.getItem(newDraftKey));
-          const draftToSave = {
-            ...(newestLocalDraft || payload),
-            status: targetStatus,
-          };
-          setPersistedReturnId(newId);
-          reportLocalDraftSave(saveWizardLocalDraft({
-            storage: localStorage,
-            key: buildWizardLocalDraftKey(newId),
-            draft: draftToSave,
-          }));
-          safeRemoveWizardLocalDraft(localStorage, newDraftKey);
-          window.history.replaceState(null, '', `/declaraciones/${newId}/wizard`);
-        } else if (targetStatus === 'Cerrada') {
-          safeRemoveWizardLocalDraft(localStorage, buildWizardLocalDraftKey(activeReturnId || id));
-        }
-        setLoadedReturnStatus(targetStatus);
-        setModalLoading(false);
-      } else {
-        const duplicateRedirectPath = buildDuplicateTaxReturnRedirectPath(res);
-        if (duplicateRedirectPath) {
-          alert(`${res.error}\n\nSe abrirá la declaración existente para continuar la carga.`);
-          window.location.href = duplicateRedirectPath;
-          return;
-        }
-
-        const syncMessage = isWizardStaleServerDraftError({
-          status: 409,
-          code: res.code,
-          error: res.error,
-        }) ? WIZARD_SERVER_DRAFT_STALE_MESSAGE : buildWizardServerDraftSyncErrorMessage(res.error);
-        setServerDraftWarning(syncMessage);
-        alert(`Error al guardar en base de datos: ${res.error}`);
-        setShowSaveModal(false);
-      }
-    })
-    .catch(err => {
-      console.error("Error de conexión al guardar:", err);
-      alert(`Error de red al intentar guardar: ${err.message}`);
-      setShowSaveModal(false);
+    if (persist.busy || persist.conflict || isUploading) return;
+    if (type === 'cerrar') {
+      setShowSaveModal(true);
+      setModalActionType(type);
+      setModalLoading(true);
+    }
+    void persist.save(type).then(ok => {
+      setModalLoading(false);
+      if (!ok) setShowSaveModal(false);
     });
   };
 
@@ -716,46 +512,15 @@ export default function WizardPage() {
 
   const [otherJustifications, setOtherJustifications] = useState<WizardOtherJustification[]>([]);
 
-  const resetWizardDetailState = React.useCallback(() => {
-    setActivoTotalInicio('0');
-    setPasivoTotalInicio('0');
-    setBienesNoComputablesInicio('0');
-    setInitialStock('0');
-    setFinalStock('0');
-    setSales([]);
-    setPurchases([]);
-    setFixedAssets([]);
-    setBankAccounts([]);
-    setCashHoldings([]);
-    setReceivables([]);
-    setLiabilities([]);
-    setWithholdings([]);
-    setGeneralDeductions(DEFAULT_WIZARD_GENERAL_DEDUCTIONS);
-    setPersonalDeductions(DEFAULT_WIZARD_PERSONAL_DEDUCTIONS);
-    setPersonalAssets([]);
-    setPersonalLiabilities([]);
-    setOtherJustifications([]);
-    setAxiDynamic([]);
-    setAxiStaticBreakdown(null);
-  }, []);
-
-  const resetWizardDetailsAfterIdentityChange = React.useCallback(() => {
-    if (typeof window === 'undefined') return;
-
-    const hasSavedState = activeReturnId
-      ? Boolean(localStorage.getItem(buildWizardLocalDraftKey(activeReturnId)))
-      : Boolean(localStorage.getItem(buildWizardNewLocalDraftKey(cuit)));
-    if (shouldResetWizardDetailsOnIdentityChange({ activeReturnId, hasSavedState })) {
-      resetWizardDetailState();
-    }
-  }, [activeReturnId, cuit, resetWizardDetailState]);
+  // Las nuevas DDJJ no reutilizan el detalle de otra identidad.
+  const resetWizardDetailsAfterIdentityChange = () => {
+    if (!activeReturnId) setTaxParameterSetId('');
+  };
 
   // Aplica al estado del wizard un snapshot de declaracion (de la base, del autoguardado local o de una recuperacion)
   const applyWizardSnapshot = React.useCallback((data: WizardStateSnapshot) => {
-    if (shouldApplyWizardSnapshotField(data, 'cuit')) {
-      setCuit(data.cuit ?? '');
-      initialCuitRef.current = data.cuit ?? '';
-    }
+    if (shouldApplyWizardSnapshotField(data, 'cuit')) setCuit(data.cuit ?? '');
+    if (typeof data.autoCalcInitialBalances === 'boolean') setAutoCalcInitialBalances(data.autoCalcInitialBalances);
     if (shouldApplyWizardSnapshotField(data, 'clientName')) setClientName(data.clientName ?? '');
     if (shouldApplyWizardSnapshotField(data, 'status')) setLoadedReturnStatus(data.status ?? 'Borrador');
     if (shouldApplyWizardSnapshotField(data, 'fiscalYear')) setFiscalYear(data.fiscalYear ?? 2025);
@@ -786,107 +551,31 @@ export default function WizardPage() {
     if (shouldApplyWizardSnapshotField(data, 'axiStaticBreakdown')) setAxiStaticBreakdown(data.axiStaticBreakdown ?? null);
   }, [updateCurrentStep]);
 
-  const loadFromLocalStorage = React.useCallback(() => {
-    if (!routeReturnId) {
-      try {
-        const latestNewDraft = findLatestWizardNewLocalDraft(localStorage);
-        if (latestNewDraft && window.confirm(WIZARD_NEW_LOCAL_DRAFT_RECOVERY_MESSAGE)) {
-          const draft = parseWizardLocalDraftContent(latestNewDraft.raw);
-          if (draft) {
-            applyWizardSnapshot(draft as WizardStateSnapshot);
-            setLocalDraftSavedAt(latestNewDraft.savedAt);
-            return;
-          }
-        }
-      } catch (err) {
-        console.error('No se pudo verificar si habia borradores locales nuevos:', err);
-      }
+  const draft = {
+    cuit, clientName, fiscalYear, currentStep, taxParameterSetId,
+    sales, purchases, fixedAssets, initialStock, finalStock,
+    bankAccounts, cashHoldings, receivables, liabilities, withholdings, societyParticipations, generalDeductions, personalDeductions,
+    personalAssets, personalLiabilities, otherJustifications, activoTotalInicio, pasivoTotalInicio,
+    bienesNoComputablesInicio, saldoAFavorAnterior, quebrantosAnteriores, axiDynamic,
+    axiStaticBreakdown, autoCalcInitialBalances,
+  };
+  const applyComplete = React.useCallback((data: Draft) => {
+    applyWizardSnapshot(data as WizardStateSnapshot);
+  }, [applyWizardSnapshot]);
+  const persist = useWizardPersistence({
+    id: activeReturnId, draft, immutable: isLoadedReturnImmutable,
+    paused: isLoadingData || isUploading, apply: applyComplete,
+    created: setPersistedReturnId, setStatus: setLoadedReturnStatus,
+  });
+  const localDraftWarning = persist.localError;
+  const paper = useWizardPrint(currentStep);
+  const missingDate = withholdings.findIndex(row => !row.date || !Number.isFinite(Date.parse(row.date)));
+  const serverDraftWarning = persist.error || (missingDate >= 0
+    ? 'Falta la fecha de la retención o pago n.º ' + (missingDate + 1) + '. Ingrese la fecha del comprobante en el paso 5 antes de guardar.'
+    : persist.invalid ? 'Revise el campo ' + persist.invalid : '');
+  const blockSave = isLoadedReturnImmutable || missingDate >= 0 || persist.busy || persist.conflict || isUploading || isLoadingData;
+  const identityLocked = Boolean(activeReturnId) || persist.busy || maxVisitedStep > 1 || persist.needsReview;
 
-      setCuit('');
-      setClientName('');
-      setFiscalYear(2025);
-      setTaxParameterSetId('');
-      setLoadedReturnStatus('Borrador');
-      setLoadedServerUpdatedAt(null);
-      setServerDraftSavedAt(null);
-      setServerDraftWarning(null);
-      resetWizardDetailState();
-      updateCurrentStep(1);
-      return;
-    }
-
-    const saved = localStorage.getItem(buildWizardLocalDraftKey(routeReturnId));
-    if (saved) {
-      try {
-        applyWizardSnapshot(JSON.parse(saved) as WizardStateSnapshot);
-        return;
-      } catch (e) {
-        console.error("Failed parsing wizard state from localStorage", e);
-      }
-    }
-
-    // Fallback de desarrollo para casos demo locales sin base.
-    if (process.env.NODE_ENV !== 'production' && routeReturnId === 'return-2') {
-      setCuit('27-95430211-3');
-      initialCuitRef.current = '27-95430211-3';
-      setClientName('Maria Luz Gomez');
-      setFiscalYear(2025);
-      setLoadedReturnStatus('En Revisión');
-      setSales([
-        { date: '2025-04-12', netAmount: '12400000', isExempt: false },
-        { date: '2025-07-20', netAmount: '150000', isExempt: true }
-      ]);
-      setPurchases([
-        { date: '2025-03-14', netAmount: '8000000', isDeductible: true, isExempt: false, expenseType: 'MateriaPrima' },
-        { date: '2025-06-18', netAmount: '1200000', isDeductible: true, isExempt: false, expenseType: 'GastosGenerales' }
-      ]);
-      setBankAccounts([
-        { id: 'bank-2', name: 'Banco Nación', cuitBank: '30-50001091-2', accountNumber: '00344-9-122-3', accountType: 'Caja de Ahorro', currency: 'ARS', nominalInitial: '100005', nominalFinal: '350000', tcInitial: '1', tcFinal: '1', interests: '800' }
-      ]);
-      setWithholdings([
-        { amount: '150000', taxCode: 'Ganancias' }
-      ]);
-      setGeneralDeductions({
-        autonomos: '200005',
-        servicioDomestico: '0',
-        seguroVida: '50000',
-        seguroRetiro: '0',
-        gastosSepelio: '0',
-        interesesHipoteca: '0',
-        gastosEducativos: '200000',
-        alquilerCasaHabitacion: '0',
-        deduccionLocadorLocatario: '0',
-        donaciones: '0',
-        medicosAsistencial: '0',
-        honorariosMedicos: '0',
-      });
-      setPersonalDeductions({
-        tieneConyuge: false,
-        cantidadHijos: 0,
-        cantidadHijosIncapacitados: 0,
-        tipoDeduccionEspecial: 'Autonomo',
-        esJubiladoOchoHaberes: false,
-      });
-      setPersonalAssets([
-        { description: 'Inmueble Particular', type: 'Inmueble', valueInitial: '8000000', valueFinal: '8000000' }
-      ]);
-      updateCurrentStep(1);
-    } else if (process.env.NODE_ENV !== 'production') {
-      const targetReturn = mockTaxReturns.find(r => r.id === routeReturnId);
-      if (targetReturn) {
-        setCuit(targetReturn.cuit);
-        initialCuitRef.current = targetReturn.cuit;
-        setClientName(targetReturn.clientName);
-        setFiscalYear(targetReturn.year);
-        setLoadedReturnStatus(targetReturn.status);
-        if (targetReturn.currentStep) {
-          updateCurrentStep(Math.min(6, targetReturn.currentStep));
-        }
-      }
-    }
-  }, [routeReturnId, applyWizardSnapshot, resetWizardDetailState, updateCurrentStep]);
-
-  // Hook 1: Cargar estado persistido al iniciar (Mount) e inicializar padrón de contribuyentes
   useEffect(() => {
     if (typeof window !== 'undefined') {
       Promise.all([
@@ -909,39 +598,8 @@ export default function WizardPage() {
         setClientRegistryLoadError('No se pudo cargar el padron de Clientes. Verifique la conexion y reintente antes de avanzar.');
       });
 
-      if (routeReturnId) {
-        fetch(`/api/declaraciones/${routeReturnId}`)
-          .then(res => res.json())
-          .then(res => {
-            if (res.success && res.data) {
-              const data = res.data as WizardStateSnapshot & { updatedAt?: string };
-              setLoadedServerUpdatedAt(typeof data.updatedAt === 'string' ? data.updatedAt : null);
-              setServerDraftSavedAt(typeof data.updatedAt === 'string' ? data.updatedAt : null);
-              setServerDraftWarning(null);
-              // Capturar la copia local ANTES de aplicar los datos de la base:
-              // si tiene carga mas reciente sin guardar, se ofrecera recuperarla (ver autoguardado)
-              const localDraftRaw = localStorage.getItem(buildWizardLocalDraftKey(routeReturnId));
-              if (localDraftRaw) {
-                pendingLocalRecoveryRef.current = {
-                  localDraftRaw,
-                  serverUpdatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
-                };
-              }
-              applyWizardSnapshot(data);
-            } else {
-              loadFromLocalStorage();
-            }
-          })
-          .catch(err => {
-            console.error("Error al cargar la declaración desde la base de datos:", err);
-            loadFromLocalStorage();
-          })
-          .finally(() => {
-            setLoadedRouteReturnId(routeReturnId);
-          });
-      }
     }
-  }, [loadFromLocalStorage, routeReturnId, applyWizardSnapshot]);
+  }, []);
 
   // Candidatos a bienes de uso detectados por la importación del libro mensual (circuito del Paso 4).
   useEffect(() => {
@@ -991,143 +649,20 @@ export default function WizardPage() {
     }]);
   };
 
-  // Hook 2: Auto-Guardar progreso del Wizard en tiempo real (reaccionando a cualquier cambio de estado)
-  useEffect(() => {
-    if (typeof window !== 'undefined' && cuit && clientName) {
-      const wizardState = {
-        cuit,
-        clientName,
-        fiscalYear,
-        currentStep,
-        taxParameterSetId,
-        sales,
-        purchases,
-        fixedAssets,
-        initialStock,
-        finalStock,
-        bankAccounts,
-        cashHoldings,
-        receivables,
-        liabilities,
-        withholdings,
-        societyParticipations,
-        generalDeductions,
-        personalDeductions,
-        personalAssets,
-        personalLiabilities,
-        otherJustifications,
-        activoTotalInicio,
-        pasivoTotalInicio,
-        bienesNoComputablesInicio,
-        saldoAFavorAnterior,
-        quebrantosAnteriores,
-        axiDynamic,
-        axiStaticBreakdown
-      };
-
-      const saveKey = activeReturnId ? buildWizardLocalDraftKey(activeReturnId) : buildWizardNewLocalDraftKey(cuit);
-      const serializedWizardState = JSON.stringify(wizardState);
-      const localDraftResult = saveWizardLocalDraft({
-        storage: localStorage,
-        key: saveKey,
-        draft: wizardState,
-      });
-      queueMicrotask(() => reportLocalDraftSave(localDraftResult));
-
-      // Si al montar se cargo la declaracion desde la base, verificar si la copia local previa
-      // tenia carga mas reciente sin guardar (ej: salida sin Guardar como Borrador) y ofrecer recuperarla
-      const pendingRecovery = pendingLocalRecoveryRef.current;
-      if (pendingRecovery) {
-        pendingLocalRecoveryRef.current = null;
-        const offerRecovery = shouldOfferWizardDraftRecovery({
-          localDraftRaw: pendingRecovery.localDraftRaw,
-          serverStateRaw: serializedWizardState,
-          serverUpdatedAt: pendingRecovery.serverUpdatedAt,
-        });
-        if (offerRecovery && window.confirm(WIZARD_LOCAL_DRAFT_RECOVERY_MESSAGE)) {
-          try {
-            const recoveredDraft = parseWizardLocalDraftContent(pendingRecovery.localDraftRaw);
-            if (recoveredDraft) {
-              applyWizardSnapshot(recoveredDraft as WizardStateSnapshot);
-              setLocalDraftSavedAt(new Date().toISOString());
-            }
-            return;
-          } catch (err) {
-            console.error('No se pudo recuperar la copia local del wizard:', err);
-          }
-        }
-      }
-
-      if (!activeReturnId && currentStep > 1 && clientName && cuit) {
-        if (isCreatingRef.current) return;
-        isCreatingRef.current = true;
-        const createPayload = { ...wizardState, status: 'Borrador' };
-
-        fetch('/api/declaraciones', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(createPayload)
-        })
-        .then(res => res.json())
-        .then(res => {
-          if (res.success && res.data?.id) {
-            const newId = res.data.id;
-            const newDraftKey = buildWizardNewLocalDraftKey(cuit);
-            const newestLocalDraft = parseWizardLocalDraftContent(localStorage.getItem(newDraftKey));
-            const draftToSave = newestLocalDraft || createPayload;
-            setPersistedReturnId(newId);
-            setLoadedReturnStatus('Borrador');
-            if (typeof res.data.updatedAt === 'string') {
-              setLoadedServerUpdatedAt(res.data.updatedAt);
-              setServerDraftSavedAt(res.data.updatedAt);
-              setServerDraftWarning(null);
-            }
-            reportLocalDraftSave(saveWizardLocalDraft({
-              storage: localStorage,
-              key: buildWizardLocalDraftKey(newId),
-              draft: draftToSave,
-            }));
-            safeRemoveWizardLocalDraft(localStorage, newDraftKey);
-            window.location.href = `/declaraciones/${newId}/wizard`;
-          } else {
-            const duplicateRedirectPath = buildDuplicateTaxReturnRedirectPath(res);
-            if (duplicateRedirectPath) {
-              window.location.href = duplicateRedirectPath;
-              return;
-            }
-
-            isCreatingRef.current = false;
-            setServerDraftWarning(buildWizardServerDraftSyncErrorMessage(res.error));
-          }
-        })
-        .catch(err => {
-          console.error("Error al crear declaración en servidor:", err);
-          isCreatingRef.current = false;
-          setServerDraftWarning(buildWizardServerDraftSyncErrorMessage(errorMessage(err)));
-        });
-      }
-    }
-  }, [
-    activeReturnId, cuit, clientName, fiscalYear, currentStep, taxParameterSetId,
-    sales, purchases, fixedAssets, initialStock, finalStock,
-    bankAccounts, cashHoldings, receivables, liabilities, withholdings, societyParticipations, generalDeductions, personalDeductions,
-    personalAssets, personalLiabilities, otherJustifications, activoTotalInicio, pasivoTotalInicio,
-    bienesNoComputablesInicio, saldoAFavorAnterior, quebrantosAnteriores, axiDynamic,
-    axiStaticBreakdown, applyWizardSnapshot, reportLocalDraftSave
-  ]);
-
   // Hook 4: Buscar resoluciones para el año seleccionado
   useEffect(() => {
+    let cancelled = false;
     fetch(`/api/parametros?year=${fiscalYear}&listResolutions=true`)
       .then(res => res.json())
       .then(res => {
+        if (cancelled) return;
         if (res.success && res.data) {
           const resolutionData = res.data as TaxResolutionOption[];
           setResolutions(resolutionData);
           // Si el taxParameterSetId actual no está en la lista de resoluciones del nuevo año,
           // o está vacío, asignar la primera por defecto (que es la última versión en orden desc)
           const found = resolutionData.find(r => r.id === taxParameterSetId);
-          if (!found && resolutionData.length > 0) {
+          if (!activeReturnId && !found && resolutionData.length > 0) {
             setTaxParameterSetId(resolutionData[0].id);
           }
         } else {
@@ -1135,10 +670,12 @@ export default function WizardPage() {
         }
       })
       .catch(err => {
+        if (cancelled) return;
         console.error("Error al obtener resoluciones:", err);
         setResolutions([]);
       });
-  }, [fiscalYear, taxParameterSetId, paramRefetchTrigger]);
+    return () => { cancelled = true; };
+  }, [fiscalYear, taxParameterSetId, paramRefetchTrigger, activeReturnId]);
 
   // Hook 5: Cargar detalles de la resolución/parámetros activa para cálculos en tiempo real en el front
   useEffect(() => {
@@ -1338,7 +875,7 @@ export default function WizardPage() {
   // ==========================================
   const addRow = (type: 'sales' | 'purchases' | 'assets' | 'withholdings' | 'personalAssets' | 'bankAccounts' | 'cashHoldings' | 'receivables' | 'liabilities' | 'personalLiabilities' | 'otherJustifications' | 'societyParticipations' | 'axiDynamic') => {
     if (type === 'sales') {
-      setSales([...sales, { date: `${fiscalYear}-01-01`, netAmount: '0', isExempt: false }]);
+      setSales([...sales, { date: `${fiscalYear}-01-01`, netAmount: '0', isExempt: false, saleCategory: 'Bienes', isComputable: true }]);
     } else if (type === 'purchases') {
       setPurchases([...purchases, { date: `${fiscalYear}-01-01`, netAmount: '0', isDeductible: true, isExempt: false, expenseType: DEFAULT_PURCHASE_EXPENSE_TYPE }]);
     } else if (type === 'assets') {
@@ -1404,10 +941,12 @@ export default function WizardPage() {
       : value;
     if (type === 'sales') {
       const updated = [...sales];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setSales(updated);
     } else if (type === 'purchases') {
       const updated = [...purchases];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setPurchases(updated);
       if (field === 'date') {
@@ -1415,6 +954,7 @@ export default function WizardPage() {
       }
     } else if (type === 'assets') {
       const updated = [...fixedAssets];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       if (field === 'purchaseDate') {
         const purchaseDate = value instanceof Date || typeof value === 'string' || value == null ? value : String(value);
@@ -1423,42 +963,52 @@ export default function WizardPage() {
       setFixedAssets(updated);
     } else if (type === 'withholdings') {
       const updated = [...withholdings];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setWithholdings(updated);
     } else if (type === 'personalAssets') {
       const updated = [...personalAssets];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setPersonalAssets(updated);
     } else if (type === 'bankAccounts') {
       const updated = [...bankAccounts];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setBankAccounts(updated);
     } else if (type === 'cashHoldings') {
       const updated = [...cashHoldings];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setCashHoldings(updated);
     } else if (type === 'receivables') {
       const updated = [...receivables];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setReceivables(updated);
     } else if (type === 'liabilities') {
       const updated = [...liabilities];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setLiabilities(updated);
     } else if (type === 'personalLiabilities') {
       const updated = [...personalLiabilities];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setPersonalLiabilities(updated);
     } else if (type === 'otherJustifications') {
       const updated = [...otherJustifications];
+      updated[index] = { ...updated[index] };
       updated[index][field] = field === 'column' ? coerceWizardOtherJustificationColumn(value as string | number | null | undefined) : value;
       setOtherJustifications(updated);
     } else if (type === 'societyParticipations') {
       const updated = [...societyParticipations];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setSocietyParticipations(updated);
     } else if (type === 'axiDynamic') {
       const updated = [...axiDynamic];
+      updated[index] = { ...updated[index] };
       updated[index][field] = cellValue;
       setAxiDynamic(updated);
     }
@@ -1471,6 +1021,7 @@ export default function WizardPage() {
     const selectedFiles = Array.from(event.target.files || []);
     if (selectedFiles.length === 0) return;
 
+    if (isUploading || isLoadedReturnImmutable) return;
     setIsUploading(true);
     setUploadError(null);
     setUploadSummary(null);
@@ -1504,6 +1055,8 @@ export default function WizardPage() {
           date: new Date(s.date).toISOString().split('T')[0],
           netAmount: s.netAmount,
           isExempt: s.isExempt,
+          saleCategory: 'Bienes',
+          isComputable: true,
           invoiceType: s.invoiceType,
           invoiceNumber: s.invoiceNumber,
           customerName: s.customerName,
@@ -1791,12 +1344,7 @@ export default function WizardPage() {
     ? backendPreview.result
     : localCalculationResult;
   const hasMissingIpcWarning = calculationResult?.warnings.some(isMissingIpcWarning) ?? false;
-  const hasStartedDeclaration = Boolean(clientName.trim() || cuit.trim() || currentStep > 1 || activeReturnId);
-  const isWizardPersisting = showSaveModal || modalLoading || isLoadingData;
-  const shouldConfirmWizardExit = shouldWarnBeforeWizardExit({
-    hasStartedDeclaration,
-    isPersisting: isWizardPersisting,
-  });
+  const shouldConfirmWizardExit = persist.dirty || persist.busy || isUploading || persist.conflict;
 
   useEffect(() => {
     if (!shouldConfirmWizardExit) return;
@@ -1819,7 +1367,7 @@ export default function WizardPage() {
     }
 
     await fetch('/api/auth/logout', { method: 'POST' });
-    window.location.href = '/login';
+    window.location.replace('/login');
   };
 
   const dynamicPatrimonioInicio = sumTotalActivo - sumTotalPasivo;
@@ -1867,7 +1415,7 @@ export default function WizardPage() {
     clientName,
     cuit,
     fiscalYear,
-    status: activeReturnId ? 'Borrador / En edicion' : 'Nueva DDJJ sin guardar',
+    status: activeReturnId ? loadedReturnStatus + (persist.dirty ? ' · Cambios pendientes' : '') : 'Nueva DDJJ sin guardar',
     currentStep,
     sales,
     purchases,
@@ -1895,12 +1443,10 @@ export default function WizardPage() {
     calculationResult,
   });
 
-  // Buscar si el cliente actual (según el CUIT ingresado) tiene una DDJJ anterior cerrada en la BD o mock
-  const clientObj = dbClients.find(c => c.cuit === cuit) || mockClients.find(c => c.cuit === cuit);
-  const previousReturnObj = clientObj
-    ? (dbDeclaraciones.find(r => r.cuit === cuit && r.year === fiscalYear - 1 && r.status === 'Cerrada') ||
-       mockTaxReturns.find(r => r.clientId === clientObj.id && r.year === fiscalYear - 1 && r.status === 'Cerrada'))
-    : null;
+  const clientObj = dbClients.find(c => c.cuit === cuit);
+  const previousReturnObj = clientObj && dbDeclaraciones.find(
+    r => r.cuit === cuit && r.year === fiscalYear - 1 && r.status === 'Cerrada'
+  );
 
   const handleAxiStaticCellChange = (
     type: 'activo' | 'pasivo',
@@ -2085,6 +1631,15 @@ export default function WizardPage() {
     target.dispatchEvent(new Event('input', { bubbles: true }));
   };
 
+  if (!persist.ready || persist.readingHistory) return (
+    <main className="p-12 text-center" role="status">
+      {persist.loadError ? <>
+        <p>No se pudo validar la declaración completa. El guardado está bloqueado.</p>
+        <button onClick={() => window.location.reload()}>Reintentar carga</button>
+      </> : 'Cargando declaración completa…'}
+    </main>
+  );
+
   return (
     <div
       className="min-h-screen bg-[#09090b] text-[#f4f4f5] font-sans antialiased selection:bg-teal-500/25 selection:text-teal-200"
@@ -2135,14 +1690,22 @@ export default function WizardPage() {
               Volver al Dashboard
             </Link>
             <span className="text-zinc-800">|</span>
-            <button
-              type="button"
-              onClick={() => typeof window !== 'undefined' && window.print()}
-              className="hover:text-teal-400 transition-colors flex items-center gap-1.5 text-xs text-zinc-400 font-bold uppercase tracking-wider cursor-pointer bg-transparent border-0"
-            >
-              <Printer className="h-4 w-4 text-teal-455" />
-              Generar Legajo de Carga (PDF)
-            </button>
+            <details className="relative">
+              <summary className="flex items-center gap-2 text-xs font-bold text-teal-300 cursor-pointer">
+                <Printer className="h-4 w-4" /> Imprimir / PDF ▾
+              </summary>
+              <div className="absolute top-7 left-0 z-50 w-64 rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-xs shadow-xl">
+                {([['step', 'Imprimir paso ' + currentStep + ' completo'], ['all', 'Imprimir los 6 pasos con detalle'],
+                  ['summary', 'Legajo resumido']] as const).map(([mode, label]) => (
+                  <button key={mode} type="button" className="block w-full p-3 text-left hover:bg-zinc-800"
+                    onClick={event => {
+                      event.currentTarget.closest('details')?.removeAttribute('open');
+                      paper.print(mode);
+                    }}>{label}</button>
+                ))}
+                <p className="p-3 text-zinc-400">El detalle incluye todas las filas, sin filtros. Para crear un PDF, elija «Guardar como PDF» al imprimir.</p>
+              </div>
+            </details>
           </div>
 
           <div className="flex items-center gap-2">
@@ -2163,20 +1726,14 @@ export default function WizardPage() {
 
           <div className="text-right text-xs font-semibold text-zinc-500">
             <div>Paso {currentStep} de 6</div>
-            {!localDraftWarning && localDraftSavedAtLabel && (
-              <div className="mt-0.5 text-[10px] font-medium text-zinc-400">
-                Copia local {localDraftSavedAtLabel}
-              </div>
+            <div role="status" className={serverDraftWarning ? 'text-red-400' : persist.dirty || persist.busy ? 'text-amber-300' : 'text-teal-300'}>
+              {serverDraftWarning ? 'Error' : persist.dirty || persist.busy || !persist.updatedAt ? 'Pendiente' : 'Guardado en la base'}
+              {persist.updatedAt && <div>Último guardado · {new Date(persist.updatedAt).toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour12: false })} ART</div>}
+            </div>
+            {!isLoadedReturnImmutable && currentStep !== 6 && (
+              <button disabled={blockSave || !persist.dirty} onClick={() => handleSaveAction('borrador')}
+                className="text-white underline disabled:opacity-40">Guardar como Borrador</button>
             )}
-            {serverDraftWarning ? (
-              <div className="mt-0.5 text-[10px] font-bold text-amber-400">
-                Base pendiente
-              </div>
-            ) : serverDraftSavedAtLabel ? (
-              <div className="mt-0.5 text-[10px] font-medium text-zinc-400">
-                Base {serverDraftSavedAtLabel}
-              </div>
-            ) : null}
           </div>
         </div>
       </header>
@@ -2239,12 +1796,40 @@ export default function WizardPage() {
         </div>
       </div>
 
-      <WizardLoadReportPrint report={loadReport} />
+      <div id="wizard-summary" data-selected={paper.summary} className={paper.summary ? '' : 'hidden'}>
+        <WizardLoadReportPrint report={loadReport} />
+      </div>
+      <article className={paper.summary ? 'hidden' : 'wizard-document hidden print:block'}>
+        <header>
+          <strong>JABA · Ganancias {fiscalYear} · {clientName} · {cuit}</strong>
+          <p>{loadedReturnStatus} · {serverDraftWarning || (persist.dirty || persist.busy || !persist.updatedAt
+            ? 'Cambios pendientes de guardado' : 'Guardado en la base')}</p>
+        </header>
+        <div id="wizard-paper" />
+      </article>
 
       {/* CONTENIDO DEL WIZARD: mismo ancho que el header y la barra de progreso (max-w-7xl).
           Con max-w-5xl las tablas de comprobantes scrolleaban horizontalmente aun con
           pantalla ancha de sobra (reporte del usuario 2026-07-16). */}
       <main className="max-w-7xl mx-auto px-6 py-10 print:hidden">
+        {!activeReturnId && !identityLocked && dbClients.some(c => c.cuit === cuit && c.name === clientName) &&
+          !dbDeclaraciones.some(d => d.cuit === cuit && d.year === fiscalYear) && (
+          <button className="mb-4 text-teal-300" onClick={persist.recoverNew}>Buscar copia local de este cliente y período</button>
+        )}
+        {persist.needsReview && persist.dirty && (
+          <p role="alert" className="mb-4 text-amber-300">Autoguardado en pausa. Revise la recuperación o las bajas y use Guardar como Borrador para confirmar.</p>
+        )}
+        {(persist.dirty || serverDraftWarning || localDraftWarning) && (
+          <div className="flex gap-4 mb-4 text-sm text-teal-300">
+            <button onClick={persist.download}>Descargar copia de esta ventana</button>
+            {persist.conflict && <a target="_blank" rel="noopener noreferrer" href={'/declaraciones/' + activeReturnId + '/wizard?soloBase=1'}>
+              Abrir la base en otra pestaña para comparar y pasar los cambios
+            </a>}
+          </div>
+        )}
+        {activeReturnId && !blockSave && !persist.dirty && !sales.length && !purchases.length && (
+          <button className="mb-4 text-teal-300" onClick={persist.recoverInvoices}>Revisar comprobantes del historial</button>
+        )}
         {localDraftWarning && (
           <div className="mb-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-100">
             <div className="flex items-start gap-3">
@@ -2267,13 +1852,23 @@ export default function WizardPage() {
                   <p className="mt-1 text-xs leading-normal text-zinc-300">{serverDraftWarning}</p>
                 </div>
               </div>
-              {!isLoadedReturnImmutable && (
+              {missingDate >= 0 && !isLoadedReturnImmutable ? (
+                <button type="button" className="text-amber-200 underline" onClick={() => {
+                  setActiveSubTab('deducciones');
+                  updateCurrentStep(5);
+                  requestAnimationFrame(() => {
+                    const field = document.getElementById('retention-date-' + missingDate);
+                    field?.focus();
+                    field?.scrollIntoView({ block: 'center' });
+                  });
+                }}>Completar fecha</button>
+              ) : !blockSave && (
                 <button
                   type="button"
-                  onClick={() => saveToServer(currentStep)}
+                  onClick={() => handleSaveAction('borrador')}
                   className="h-9 shrink-0 rounded-lg border border-amber-400/30 px-3 text-[10px] font-bold uppercase tracking-wider text-amber-100 transition-colors hover:bg-amber-400/10"
                 >
-                  {WIZARD_SERVER_DRAFT_RETRY_LABEL}
+                  Reintentar guardado
                 </button>
               )}
             </div>
@@ -2295,10 +1890,10 @@ export default function WizardPage() {
         )}
 
         {/* ENVASE DE CONTENIDO (GLASSMORPHISM PANEL) */}
-        <div className="bg-[#121216] border border-zinc-800 rounded-xl p-8 shadow-2xl">
+        <div data-wizard-panel="" className="bg-[#121216] border border-zinc-800 rounded-xl p-8 shadow-2xl">
 
           {/* PASO 1: IDENTIFICACIÓN DEL CLIENTE Y PERÍODO */}
-          {currentStep === 1 && (
+          {paper.showStep(1) && (
             <div className="space-y-6">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 1: Identificación del Contribuyente</h2>
@@ -2322,7 +1917,7 @@ export default function WizardPage() {
                   <div className="relative">
                     <input
                       type="text"
-                      value={clientName || ''}
+                      disabled={identityLocked} value={clientName || ''}
                       onChange={(e) => {
                         setClientName(e.target.value);
                         resetWizardDetailsAfterIdentityChange();
@@ -2340,6 +1935,7 @@ export default function WizardPage() {
                     />
                     <button
                       type="button"
+                      disabled={identityLocked}
                       onClick={() => setIsDropdownOpen(!isDropdownOpen)}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 text-xs font-bold focus:outline-none"
                     >
@@ -2348,7 +1944,7 @@ export default function WizardPage() {
                   </div>
 
                   {/* Dropdown Options List */}
-                  {isDropdownOpen && dbClients.length > 0 && (
+                  {!paper.detailed && !identityLocked && isDropdownOpen && dbClients.length > 0 && (
                     <div className="absolute left-0 right-0 mt-1 max-h-60 overflow-y-auto bg-[#121216]/95 backdrop-blur-md border border-zinc-800 rounded-lg shadow-2xl z-50 divide-y divide-zinc-850">
                       {dbClients
                         .filter(c => {
@@ -2382,7 +1978,7 @@ export default function WizardPage() {
                   <label className="text-xs uppercase font-bold text-zinc-500 tracking-wider">CUIT (Formato Oficial)</label>
                   <input
                     type="text"
-                    value={cuit || ''}
+                    disabled={identityLocked} value={cuit || ''}
                     onChange={(e) => {
                       setCuit(formatCuit(e.target.value));
                       resetWizardDetailsAfterIdentityChange();
@@ -2396,9 +1992,10 @@ export default function WizardPage() {
                 <div className="space-y-2">
                   <label className="text-xs uppercase font-bold text-zinc-500 tracking-wider">Período Fiscal</label>
                   <select
-                    value={fiscalYear}
+                    disabled={identityLocked} value={fiscalYear}
                     onChange={(e) => {
                       const newYear = Number(e.target.value);
+                      setTaxParameterSetId('');
                       setFiscalYear(newYear);
                       loadClientHistory(cuit, clientName, newYear);
                     }}
@@ -2526,93 +2123,90 @@ export default function WizardPage() {
                       <span className="text-[10px] text-zinc-450 block">Se encontró la Declaración Jurada del período {fiscalYear - 1} de {clientObj?.name} (Cerrada) en el sistema.</span>
                     </div>
                     <button
+                      disabled={blockSave || persist.needsReview}
                       onClick={() => {
-                        if (previousReturnObj.id === 'return-3') {
-                          setActivoTotalInicio('18400000');
-                          setPasivoTotalInicio('0');
-                          setBienesNoComputablesInicio('1500000');
-                          setInitialStock('2000000');
-                          setBankAccounts([
-                            { id: 'bank-1', name: 'Banco Galicia', cuitBank: '30-50001087-9', accountNumber: '00123-4-567-8', accountType: 'Cuenta Corriente', currency: 'ARS', nominalInitial: '480000', nominalFinal: '480000', tcInitial: '1', tcFinal: '1', interests: '1500' }
-                          ]);
-                          alert(`¡Saldos del ejercicio anterior (${fiscalYear - 1}) importados con éxito! Los saldos iniciales y existencias se han cargado en el patrimonio de inicio.`);
-                        } else {
-                          setIsHistoryImportLoading(true);
-                          fetch(`/api/declaraciones/${previousReturnObj.id}`)
-                            .then(res => res.json())
-                            .then(res => {
-                              if (res.success && res.data) {
-                                const prevData = res.data as WizardPreviousReturnData;
-                                let totalActivosCierre = new Decimal(0);
+                        if (!window.confirm('¿Importar el ejercicio anterior? Se reemplazarán existencias iniciales, saldos de inicio, bancos, activos personales y bienes de uso.')) return;
+                        setIsHistoryImportLoading(true);
+                        fetch(`/api/declaraciones/${previousReturnObj.id}`)
+                          .then(res => res.json())
+                          .then(res => {
+                            if (!res.success || !serverSchema.safeParse(res.data).success || res.data.id !== previousReturnObj.id ||
+                                res.data.status !== 'Cerrada' || res.data.cuit !== cuit || res.data.fiscalYear !== fiscalYear - 1) {
+                              throw new Error('La declaración anterior está incompleta o no corresponde al contribuyente.');
+                            } else {
+                              const prevData = res.data as WizardPreviousReturnData;
+                              let totalActivosCierre = new Decimal(0);
 
-                                // Existencias
-                                const stockFinal = new Decimal(prevData.finalStock || 0);
-                                totalActivosCierre = totalActivosCierre.plus(stockFinal);
-                                setInitialStock(wizardMoneyToString(prevData.finalStock));
+                              // Existencias
+                              const stockFinal = new Decimal(prevData.finalStock || 0);
+                              totalActivosCierre = totalActivosCierre.plus(stockFinal);
 
-                                // Disponibilidades
-                                const bankMapped = (prevData.bankAccounts || []).map(b => {
-                                  const balFinal = new Decimal(b.nominalFinal || 0);
-                                  const tcFinal = new Decimal(b.tcFinal || 1.0);
-                                  totalActivosCierre = totalActivosCierre.plus(balFinal.mul(tcFinal));
-                                  return {
-                                    id: `bank-${Date.now()}-${Math.random()}`,
-                                    name: b.name || '',
-                                    cuitBank: b.cuitBank || '',
-                                    accountNumber: b.accountNumber || '',
-                                    accountType: b.accountType || 'Cuenta Corriente',
-                                    currency: b.currency || 'ARS',
-                                    nominalInitial: b.nominalFinal || '0',
-                                    nominalFinal: '0',
-                                    tcInitial: b.tcFinal || '1',
-                                    tcFinal: '1',
-                                    interests: '0'
-                                  };
-                                });
-                                setBankAccounts(bankMapped);
 
-                                // Activos Personales
-                                const assetsMapped = (prevData.personalAssets || []).map(a => {
-                                  const vFinal = new Decimal(a.valueFinal || 0);
-                                  totalActivosCierre = totalActivosCierre.plus(vFinal);
-                                  return {
-                                    description: a.description || '',
-                                    type: a.type || 'Otros',
-                                    valueInitial: a.valueFinal || '0',
-                                    valueFinal: '0'
-                                  };
-                                });
-                                setPersonalAssets(assetsMapped);
+                              // Disponibilidades
+                              const bankMapped = (prevData.bankAccounts || []).map(b => {
+                                const balFinal = new Decimal(b.nominalFinal || 0);
+                                const tcFinal = new Decimal(b.tcFinal || 1.0);
+                                totalActivosCierre = totalActivosCierre.plus(balFinal.mul(tcFinal));
+                                return {
+                                  id: `bank-${Date.now()}-${Math.random()}`,
+                                  name: b.name || '',
+                                  cuitBank: b.cuitBank || '',
+                                  accountNumber: b.accountNumber || '',
+                                  accountType: b.accountType || 'Cuenta Corriente',
+                                  currency: b.currency || 'ARS',
+                                  nominalInitial: b.nominalFinal || '0',
+                                  nominalFinal: '0',
+                                  tcInitial: b.tcFinal || '1',
+                                  tcFinal: '1',
+                                  interests: '0'
+                                };
+                              });
 
-                                // Bienes de Uso (Amortización)
-                                const fixedMapped = (prevData.fixedAssets || []).map(a => {
-                                  totalActivosCierre = totalActivosCierre.plus(new Decimal(a.originalCost || 0));
-                                  return {
-                                    id: createWizardFixedAssetId(),
-                                    name: a.name || '',
-                                    type: a.type || 'Otro',
-                                    purchaseDate: a.purchaseDate,
-                                    originalCost: a.originalCost,
-                                    usefulLife: a.usefulLife,
-                                    yearsElapsed: wizardMoneyToNumber(a.yearsElapsed) + 1,
-                                    customReexpIndex: '1.0'
-                                  };
-                                });
-                                setFixedAssets(fixedMapped);
 
-                                setActivoTotalInicio(totalActivosCierre.toString());
-                                setPasivoTotalInicio('0');
-                                setBienesNoComputablesInicio('0');
+                              // Activos Personales
+                              const assetsMapped = (prevData.personalAssets || []).map(a => {
+                                const vFinal = new Decimal(a.valueFinal || 0);
+                                totalActivosCierre = totalActivosCierre.plus(vFinal);
+                                return {
+                                  description: a.description || '',
+                                  type: a.type || 'Otros',
+                                  valueInitial: a.valueFinal || '0',
+                                  valueFinal: '0'
+                                };
+                              });
 
-                                alert(`¡Saldos históricos e inventarios del período anterior (${fiscalYear - 1}) importados con éxito!`);
-                              }
-                            })
-                            .catch(err => {
-                              console.error("Error al importar DDJJ histórica:", err);
-                              alert("No se pudo importar automáticamente la DDJJ del período anterior.");
-                            })
-                            .finally(() => setIsHistoryImportLoading(false));
-                        }
+
+                              // Bienes de Uso (Amortización)
+                              const fixedMapped = (prevData.fixedAssets || []).map(a => {
+                                totalActivosCierre = totalActivosCierre.plus(new Decimal(a.originalCost || 0));
+                                return {
+                                  id: createWizardFixedAssetId(),
+                                  name: a.name || '',
+                                  type: a.type || 'Otro',
+                                  purchaseDate: a.purchaseDate,
+                                  originalCost: a.originalCost,
+                                  usefulLife: a.usefulLife,
+                                  yearsElapsed: wizardMoneyToNumber(a.yearsElapsed) + 1,
+                                  customReexpIndex: '1.0'
+                                };
+                              });
+                              setInitialStock(wizardMoneyToString(prevData.finalStock));
+                              setBankAccounts(bankMapped);
+                              setPersonalAssets(assetsMapped);
+                              setFixedAssets(fixedMapped);
+
+                              setActivoTotalInicio(totalActivosCierre.toString());
+                              setPasivoTotalInicio('0');
+                              setBienesNoComputablesInicio('0');
+
+                              alert(`¡Saldos históricos e inventarios del período anterior (${fiscalYear - 1}) importados con éxito!`);
+                            }
+                          })
+                          .catch(err => {
+                            console.error("Error al importar DDJJ histórica:", err);
+                            alert("No se pudo importar automáticamente la DDJJ del período anterior.");
+                          })
+                          .finally(() => setIsHistoryImportLoading(false));
                       }}
                       className="px-4 h-9 rounded bg-teal-500 hover:bg-teal-400 text-[#09090b] font-bold text-xs transition-colors shrink-0 cursor-pointer"
                     >
@@ -2660,9 +2254,9 @@ export default function WizardPage() {
           )}
 
           {/* PASO 2: INGRESOS Y VENTAS */}
-          {currentStep === 2 && (
+          {paper.showStep(2) && (
             <div className="space-y-6">
-              <MonthlyImportButton taxReturnId={activeReturnId} />
+              {!paper.detailed && !blockSave && !persist.dirty && <MonthlyImportButton taxReturnId={activeReturnId} updatedAt={persist.updatedAt} onBusy={setMonthlyBusy} />}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-white tracking-tight">Paso 2: Ventas e Ingresos Comerciales</h2>
@@ -2721,6 +2315,7 @@ export default function WizardPage() {
                 />
               )}
 
+              {paper.detailed ? <PaperInvoices rows={sales} sales /> : <>
               {/* ACCIONES MASIVAS - BULK ACTIONS PANEL */}
               {selectedSales.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg bg-teal-500/10 border border-teal-500/25 mb-4 animate-fadeIn">
@@ -2904,6 +2499,7 @@ export default function WizardPage() {
                 <Plus className="h-4 w-4 stroke-[3.5]" />
                 Añadir Fila Manual
               </button>
+              </>}
 
               {/* PARTICIPACION EN SOCIEDADES (punto 3 del PDF, criterio 2026-07-24):
                   se cargan % y resultado total; la app calcula el atribuido y queda editable. */}
@@ -3053,7 +2649,7 @@ export default function WizardPage() {
           )}
 
           {/* PASO 3: CARGA DE COMPRAS Y GASTOS CON CMV */}
-          {currentStep === 3 && (
+          {paper.showStep(3) && (
             <div className="space-y-6">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
@@ -3124,6 +2720,7 @@ export default function WizardPage() {
                 />
               )}
 
+              {paper.detailed ? <PaperInvoices rows={purchases} sales={false} /> : <>
               {/* ACCIONES MASIVAS - BULK ACTIONS PANEL */}
               {selectedPurchases.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg bg-teal-500/10 border border-teal-500/25 mb-4 animate-fadeIn">
@@ -3323,6 +2920,7 @@ export default function WizardPage() {
                 <Plus className="h-4 w-4 stroke-[3.5]" />
                 Añadir Fila Manual
               </button>
+              </>}
 
               {/* SECCIÓN: EXISTENCIAS Y CÁLCULO DE COSTO DE VENTAS (CMV) */}
               <div className="border-t border-zinc-800 pt-6 mt-6 space-y-4">
@@ -3379,7 +2977,7 @@ export default function WizardPage() {
           )}
 
           {/* PASO 4: PATRIMONIO Y ACTIVOS FIJOS */}
-          {currentStep === 4 && (
+          {paper.showStep(4) && (
             <div className="space-y-8 animate-fadeIn">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 4: Patrimonio y Activos Fijos</h2>
@@ -4238,7 +3836,7 @@ export default function WizardPage() {
           )}
 
           {/* PASO 5: DEDUCCIONES Y AJUSTES */}
-          {currentStep === 5 && (
+          {paper.showStep(5) && (
             <div className="space-y-8 animate-fadeIn">
               <div>
                 <h2 className="text-xl font-bold text-white tracking-tight">Paso 5: Deducciones Generales, Retenciones y Ajustes</h2>
@@ -4271,7 +3869,7 @@ export default function WizardPage() {
                 </button>
               </div>
 
-              {activeSubTab === 'deducciones' ? (
+              {(paper.detailed || activeSubTab === 'deducciones') && (
                 <div className="space-y-8 animate-fadeIn">
               {/* SECCIÓN 1: DEDUCCIONES GENERALES */}
               {(() => {
@@ -4293,7 +3891,7 @@ export default function WizardPage() {
                   (generalDeductions.donaciones && generalDeductions.donaciones !== '0') ||
                   (generalDeductions.honorariosMedicos && generalDeductions.honorariosMedicos !== '0');
 
-                const showSecondary = showAllDeductions || hasSecondaryDeductionsValue;
+                const showSecondary = paper.detailed || showAllDeductions || hasSecondaryDeductionsValue;
                 const documentationNotice = getGeneralDeductionsDocumentationNotice();
 
                 return (
@@ -4581,6 +4179,10 @@ export default function WizardPage() {
                           <td className="px-4 py-2">
                             <input
                               type="date"
+                              id={'retention-date-' + index}
+                              aria-label={'Fecha de retención o pago ' + (index + 1)}
+                              aria-invalid={missingDate === index}
+                              required
                               value={withholding.date || ''}
                               onChange={(e) => handleCellChange(index, 'date', e.target.value, 'withholdings')}
                               className="bg-transparent border-0 text-white text-xs font-mono focus:ring-0 focus:outline-none w-full"
@@ -4672,7 +4274,8 @@ export default function WizardPage() {
               </div>
 
                 </div>
-              ) : (
+              )}
+              {(paper.detailed || activeSubTab === 'axi') && (
                 <div className="space-y-8 animate-fadeIn">
                   {/* AXI DASHBOARD PANEL GRID */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -5036,7 +4639,8 @@ export default function WizardPage() {
           )}
 
           {/* PASO 6: CIERRE Y CONSOLIDACIÓN (CALCULATION MOTOR RESULTS) */}
-          {currentStep === 6 && calculationResult && (
+          {paper.showStep(6) && !calculationResult && <h2>Paso 6: Liquidación pendiente de cálculo</h2>}
+          {paper.showStep(6) && calculationResult && (
             <div className="space-y-8">
 
               {/* CABECERA DE RESULTADOS */}
@@ -5483,7 +5087,7 @@ export default function WizardPage() {
               <div className="flex justify-end gap-4 border-t border-zinc-800 pt-6">
                 <button
                   onClick={() => handleSaveAction('borrador')}
-                  disabled={isLoadedReturnImmutable}
+                  disabled={blockSave || !persist.dirty}
                   className={`flex items-center justify-center h-11 px-5 rounded-lg border border-zinc-700 text-zinc-300 font-semibold text-sm transition-colors ${
                     isLoadedReturnImmutable ? 'cursor-not-allowed opacity-50' : 'hover:bg-zinc-800 cursor-pointer'
                   }`}
@@ -5492,7 +5096,7 @@ export default function WizardPage() {
                 </button>
                 <button
                   onClick={() => handleSaveAction('cerrar')}
-                  disabled={isLoadedReturnImmutable}
+                  disabled={blockSave || persist.dirty}
                   className={`flex items-center justify-center h-11 px-5 rounded-lg bg-teal-500 text-[#09090b] font-bold text-sm transition-colors shadow-lg shadow-teal-500/10 ${
                     isLoadedReturnImmutable ? 'cursor-not-allowed opacity-50' : 'hover:bg-teal-400 active:scale-[0.98] cursor-pointer'
                   }`}

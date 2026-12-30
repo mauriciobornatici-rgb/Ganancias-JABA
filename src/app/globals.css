@@ -60,6 +60,44 @@ body {
     margin: 13mm 12mm;
   }
 
+  body:has(.wizard-document), body:has(#wizard-summary) {
+    background: white !important;
+  }
+  body:has(#wizard-summary) :is(.skip-link, [data-testid="environment-banner"]) { display: none !important; }
+  .wizard-document, .wizard-document * {
+    color: #111 !important;
+    background: white !important;
+    border-color: #ccc !important;
+    box-shadow: none !important;
+    animation: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere;
+    max-height: none !important;
+    height: auto !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    position: static !important;
+    opacity: 1 !important;
+    letter-spacing: normal !important;
+    line-height: 1.32 !important;
+    font-size: 9pt !important;
+  }
+  .wizard-document header { border-bottom: 2px solid; padding-bottom: 3mm; margin-bottom: 5mm; }
+  .wizard-document :is(.grid,.flex,.inline-flex,details,summary) { display: block !important; }
+  .wizard-document :is(div,span,details,summary) { width: auto !important; padding: 0 !important; margin: 1mm 0 !important; }
+  .wizard-document :is(h2,h3,h4,label) { break-after: avoid; font-weight: 700; display: block; }
+  .wizard-document h2 { font-size: 15pt !important; margin: 6mm 0 3mm; }
+  .wizard-document h3 { font-size: 11pt !important; margin: 4mm 0 2mm; }
+  .wizard-document table { width: 100% !important; table-layout: fixed; border-collapse: collapse; }
+  .wizard-document thead { display: table-header-group; }
+  .wizard-document :is(th,td) { vertical-align: top; padding: 1mm !important; border: 0.2mm solid #ccc; }
+  .wizard-document :is(th,td,td *,th *) { font-size: 7.5pt !important; }
+  .wizard-document :is(tr,button,.paper-value) { break-inside: avoid; }
+  .wizard-document .paper-value { display: block; font-weight: 600; }
+  .wizard-document button[aria-pressed] { display: inline-block; width: 32%; vertical-align: top; padding: 1mm; }
+
   .print-fiscal-doc {
     font-size: 11px;
     line-height: 1.4;
